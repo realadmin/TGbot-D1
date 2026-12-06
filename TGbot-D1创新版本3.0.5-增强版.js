@@ -242,7 +242,7 @@ async function ensureBotCommands(env) {
     },
     {
       command: 'terminate',
-      description: '删除当前访客话题'
+      description: '彻底删除当前访客（话题、私聊副本与档案）'
     },
     {
       command: 'card',
@@ -11365,64 +11365,109 @@ if (parsed.command === 'card') {
       return true;
     }
 
-    // 删除对象以「目标访客记录里的话题」为准，不用当前
-    // 消息所在的话题：在 A 的话题里执行 /terminate B 时，
-    // 用当前话题会删掉 A 的话题、解绑 B，两边都错位。
+    // 与网页访客列表「连话题、私聊一起清空」完全同款
+    // （主人 2026-12-07 亲点）：先落 intent 审计 →
+    // 清私聊侧全部副本 → purgeManagedUser 连话题带
+    // 档案整删。旧版「只删话题、解绑留档」的口径就此
+    // 退役；删除对象仍以目标访客记录里的话题为准，
+    // 不用当前消息所在的话题（在 A 的话题里执行
+    // /terminate B 时不能误删 A 的话题）。
     const targetUser =
       await dbUserGet(userId, env);
-    const targetTopicId = targetUser?.topic_id
-      ? String(targetUser.topic_id)
-      : '';
 
-    if (!targetTopicId) {
-      await dbUserUpdate(
-        userId,
-        {
-          topic_id: null,
-          info_card_message_id: null,
-          topic_creating: false,
-          topic_lock_at: null
-        },
-        env,
-        { touchActivity: false }
-      );
-
+    if (!targetUser) {
       await sendTopicNotice(
         message,
-        'ℹ️ 该访客没有话题可删除，已清除其话题绑定。',
+        'ℹ️ 该访客的记录已不存在，无需处理。',
         env
       );
 
       return true;
     }
 
-    try {
-      await telegramApi(
-        env.BOT_TOKEN,
-        'deleteForumTopic',
-        {
-          chat_id: env.ADMIN_GROUP_ID,
-          message_thread_id:
-            Number(targetTopicId)
-        }
-      );
+    const adminId = String(message.from?.id || '');
 
-      await dbUserUpdate(
-        userId,
-        {
-          topic_id: null,
-          info_card_message_id: null,
-          topic_creating: false,
-          topic_lock_at: null
-        },
+    try {
+      await writeAdminAuditStrict(
         env,
-        { touchActivity: false }
+        adminId,
+        'delete',
+        userId,
+        'intent',
+        'wipe'
       );
     } catch (error) {
+      console.error(
+        '写入删除 intent 审计失败，/terminate 已中止：',
+        error?.message || error
+      );
+
       await sendTopicNotice(
         message,
-        `❌ 删除话题失败：` +
-        `${error?.message || error}。`,
+        '❌ 审计记录写入失败，本次删除未执行，请稍后重试。',
+        env
+      );
+
+      return true;
+    }
+
+    const targetTopicId = targetUser?.topic_id
+      ? String(targetUser.topic_id)
+      : '';
+
+    // 在目标自己的话题里执行时，话题随即被删、无处
+    // 回执，保持沉默；用参数在别的话题里执行时才回
+    // 一条结果通知。
+    const inOwnTopic =
+      !!targetTopicId &&
+      String(message.message_thread_id || '') ===
+        targetTopicId;
+
+    const wipe = await wipeConversationCopies(
+      userId,
+      env,
+      false
+    );
+
+    const topicDeleted = await purgeManagedUser(
+      userId,
+      true,
+      env
+    );
+
+    await writeAdminAudit(
+      env,
+      adminId,
+      'delete',
+      userId,
+      'ok',
+      'wipe'
+    );
+
+    if (parsed.argument && !inOwnTopic) {
+      const lines = [
+        `🧹 已彻底删除访客 ${userId}：`,
+        `· 私聊删除 ${wipe.private.ok} 条` +
+          (wipe.private.failed
+            ? `，${wipe.private.failed} 条删不掉（多为超过 48 小时）`
+            : ''),
+        targetTopicId
+          ? topicDeleted
+            ? '· 话题已删除，访客档案已删除。'
+            : '· 访客档案已删除；话题删除未成功，可能仍残留在群里。'
+          : '· 访客档案已删除（该访客没有话题）。'
+      ];
+
+      if (wipe.partial) {
+        lines.push(
+          `本次调用预算已用完，还有约 ${wipe.remaining} 组私聊消息未处理；` +
+            '残余副本的配对记录已随档案一并清除，无法再按配对补删。'
+        );
+      }
+
+      await sendTopicNotice(
+        message,
+        lines.join('\n'),
         env
       );
     }
@@ -14237,7 +14282,7 @@ async function purgeManagedUser(
 /*                         自动检查更新（改版新增）                             */
 /* -------------------------------------------------------------------------- */
 
-const BOT_VERSION = 'v1.7.5';
+const BOT_VERSION = 'v1.7.6';
 const UPDATE_REPO = 'realadmin/TGbot-D1';
 const UPDATE_CACHE_KEY = 'sys:latest-release';
 const UPDATE_NOTIFIED_KEY = 'sys:update-notified';
@@ -18711,7 +18756,7 @@ function buildGuidePage(pageCtx = {}) {
     <div class=\"cmd\"><code>/ban</code><div>拉黑这位访客：他再发来的消息会被当场删掉、不再转进来，他会收到一条「⚠️ 您已被管理员拉黑，无法继续发送消息。」的通知。</div></div>
     <div class=\"cmd\"><code>/unban</code><div>除黑：他会收到一条「✅ 管理员已为您除黑，现在可以继续发送消息。」，之后恢复正常转发。</div></div>
     <div class=\"cmd\"><code>/delete</code><div>先回复选中一条消息、再发这条命令：双向删除那条消息。</div></div>
-    <div class=\"cmd\"><code>/terminate</code><div>结束会话并删掉整个话题（删了找不回来，谨慎用）。</div></div>
+    <div class=\"cmd\"><code>/terminate</code><div>结束会话并彻底清掉这位访客：整个话题、访客私聊里的聊天副本、访客档案一并删除（与访客列表里「连话题、私聊一起清空」相同，删了找不回来，谨慎用）。</div></div>
     <div class=\"cmd\"><code>/clear</code><div>清空和这位访客的整段聊天记录：话题里的转发副本和访客私聊里的副本一起删（会先弹确认按钮），私聊里的欢迎消息、验证卡与熔断回复卡也一并删掉，话题和访客档案保留；私聊里 48 小时前的消息删不掉，清完会报告条数。</div></div>
     <div class=\"cmd\"><code>/card</code><div>重新生成这个话题的资料卡。</div></div>
     <div class=\"cmd\"><code>/reverify</code><div>让这位访客重新做一次验证。</div></div>
@@ -18777,7 +18822,7 @@ function buildGuidePage(pageCtx = {}) {
   <section id=\"g-faq\">
     <h2>❓ 常见问题</h2>
     <p class=\"q\">关掉某个话题，是不是就把这个访客停掉了？</p>
-    <p>不是。关话题只对普通群成员生效，机器人和管理员照样能在里面发消息。想真正停掉一个访客，在他的话题里发 /ban；想连话题一起清掉，发 /terminate。</p>
+    <p>不是。关话题只对普通群成员生效，机器人和管理员照样能在里面发消息。想真正停掉一个访客，在他的话题里发 /ban；想连话题、私聊副本和档案一起彻底清掉，发 /terminate。</p>
     <p class=\"q\">输入 / 时，/note 这些新命令不出现在候选里？</p>
     <p>那是 Telegram App 自己缓存了旧的命令名单，彻底关掉 App 再重开就会刷新；等不及也可以把命令手打全，一样有效。</p>
     <p class=\"q\">编辑过的消息为什么没有官方的「已编辑」小字？</p>
